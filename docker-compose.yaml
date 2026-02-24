@@ -1,0 +1,137 @@
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: price_monitor_db
+    environment:
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: ${DB_NAME}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - price_monitor_net
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.4.0
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+    networks:
+      - price_monitor_net
+
+  kafka:
+    image: confluentinc/cp-kafka:7.4.0
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    networks:
+      - price_monitor_net
+
+  kafdrop:
+    image: obsidiandynamics/kafdrop
+    ports:
+      - "9000:9000"
+    environment:
+      KAFKA_BROKERCONNECT: kafka:29092
+    depends_on:
+      - kafka
+    networks:
+      - price_monitor_net
+
+
+  gateway:
+    build: 
+      context: .
+      args:
+          SERVICE_NAME: gateway
+    restart: always
+    container_name: price-monitor-gateway
+    environment:
+      IS_DEBUG: ${IS_DEBUG}
+      DB_URL: ${DB_URL}
+      KAFKA_BROKER: ${KAFKA_BROKER}
+      KAFKA_TOPIC: ${KAFKA_TOPIC}
+      KAFKA_SEARCH_TOPIC: ${KAFKA_SEARCH_TOPIC}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+      TRAVELPAYOUTS_TOKEN: ${TRAVELPAYOUTS_TOKEN}
+    depends_on:
+      db:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+    networks:              
+      - price_monitor_net
+
+  collector:
+    build:
+      context: .
+      args:
+          SERVICE_NAME: collector
+    restart: always
+    container_name: price-monitor-collector
+    environment:
+      DB_URL: ${DB_URL}
+      KAFKA_BROKER: ${KAFKA_BROKER}
+      TRAVELPAYOUTS_TOKEN: ${TRAVELPAYOUTS_TOKEN}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+    depends_on:
+      kafka:
+        condition: service_started
+    networks:              
+      - price_monitor_net
+
+  scheduler:
+    build: 
+      context: .
+      args:
+          SERVICE_NAME: scheduler
+    restart: always
+    container_name: price-monitor-scheduler
+    environment:
+      DB_URL: ${DB_URL}
+      KAFKA_BROKER: ${KAFKA_BROKER}
+      TRAVELPAYOUTS_TOKEN: ${TRAVELPAYOUTS_TOKEN}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:              
+      - price_monitor_net
+  notifier:
+    build: 
+      context: .
+      args:
+          SERVICE_NAME: notifier
+    restart: always
+    container_name: price-monitor-notifier
+    environment:
+      DB_URL: ${DB_URL}
+      KAFKA_BROKER: ${KAFKA_BROKER}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+      TRAVELPAYOUTS_TOKEN: ${TRAVELPAYOUTS_TOKEN}
+    depends_on:
+      kafka:
+        condition: service_started
+    networks:             
+      - price_monitor_net
+
+networks:
+  price_monitor_net:
+    driver: bridge
+
+volumes:
+  postgres_data:
