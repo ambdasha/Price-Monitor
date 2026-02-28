@@ -11,6 +11,8 @@ import (
 	"os/signal"
 	"syscall"
 	"os"
+	"strings"
+	"io"
 
 	"github.com/ambdasha/price-monitor/internal/config"
 	"github.com/ambdasha/price-monitor/internal/models"
@@ -27,12 +29,31 @@ var (
 
 func loadAirlines() {
 	log.Println("Загружаю справочник авиакомпаний...")
-	resp, err := http.Get("https://api.travelpayouts.com/data/ru/airlines.json")
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.travelpayouts.com/data/ru/airlines.json", nil)
+	if err != nil {
+		log.Printf("Не удалось создать запрос справочника: %v", err)
+		return
+	}
+
+	resp, err := client.Do(req)
 	if err != nil {
 		log.Printf("Не удалось загрузить авиакомпании: %v", err)
 		return
 	}
+
 	defer resp.Body.Close()
+	
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(resp.Body)
+		log.Printf("Справочник авиакомпаний: плохой статус %d, body=%s", resp.StatusCode, string(b))
+		return
+	}
 
 	var data []struct {
 		Code string `json:"code"`
@@ -83,8 +104,53 @@ func getAirlineName(code string) string {
 	return "Рейс " + code 
 }
 
+func nullIfEmpty(s string) any {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	return s
+}
+
+func saveChatState(ctx context.Context, conn *pgx.Conn, chatID int64, msgID int, ticket models.PriceUpdate) {
+	var depDate any = nil
+	if t, err := time.Parse(time.RFC3339, ticket.DepartureDate); err == nil {
+		d := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+		depDate = d
+	}
+
+	direct := (ticket.Transfers == 0)
+
+	_, err := conn.Exec(ctx, `
+		INSERT INTO chat_state(
+			chat_id, last_track_message_id,
+			origin_code, origin_name,
+			destination_code, destination_name,
+			departure_date, airline, direct
+		)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		ON CONFLICT (chat_id) DO UPDATE SET
+			last_track_message_id = EXCLUDED.last_track_message_id,
+			origin_code = EXCLUDED.origin_code,
+			origin_name = EXCLUDED.origin_name,
+			destination_code = EXCLUDED.destination_code,
+			destination_name = EXCLUDED.destination_name,
+			departure_date = EXCLUDED.departure_date,
+			airline = EXCLUDED.airline,
+			direct = EXCLUDED.direct
+	`,
+		chatID, msgID,
+		ticket.Origin, ticket.OriginName,
+		ticket.Destination, ticket.DestinationName,
+		depDate, nullIfEmpty(ticket.Airline), direct,
+	)
+	if err != nil {
+		log.Printf("DB error updating chat_state: %v", err)
+	}
+}
+
 func sendTicket(bot *tgbotapi.BotAPI, conn *pgx.Conn, ctx context.Context, ticket models.PriceUpdate) {
 	if ticket.NotFound {
+
 		text := fmt.Sprintf(
 			"Билетов не нашлось.\n\nМаршрут: %s -> %s\nДанных на эти даты сейчас нет (рейсы могут быть еще не открыты).",
 			ticket.OriginName, ticket.DestinationName,
@@ -122,6 +188,7 @@ func sendTicket(bot *tgbotapi.BotAPI, conn *pgx.Conn, ctx context.Context, ticke
 	row := []tgbotapi.InlineKeyboardButton{
 		tgbotapi.NewInlineKeyboardButtonURL("Купить", ticket.Link),
 	}
+
 	if ticket.SubscriptionID > 0 {
 		row = append(row, tgbotapi.NewInlineKeyboardButtonData("Отписаться", fmt.Sprintf("unsub_%d", ticket.SubscriptionID)))
 	} else {
@@ -130,22 +197,15 @@ func sendTicket(bot *tgbotapi.BotAPI, conn *pgx.Conn, ctx context.Context, ticke
 	msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(tgbotapi.NewInlineKeyboardRow(row...))
 
 	sent, err := bot.Send(msg)
-if err != nil {
-    log.Printf("Telegram send error: %v", err)
-    return
-}
 
-if ticket.SubscriptionID <= 0 && !ticket.NotFound {
-    _, e := conn.Exec(ctx, `
-        INSERT INTO chat_state(chat_id, last_track_message_id)
-        VALUES ($1, $2)
-        ON CONFLICT (chat_id) DO UPDATE
-        SET last_track_message_id = EXCLUDED.last_track_message_id
-    `, ticket.ChatID, sent.MessageID)
-    if e != nil {
-        log.Printf("DB error updating chat_state: %v", e)
-    }
-}
+	if err != nil {
+		log.Printf("Telegram send error: %v", err)
+		return
+	}
+
+	if ticket.SubscriptionID <= 0 && ticket.Price > 0 && !ticket.NotFound {
+		saveChatState(ctx, conn, ticket.ChatID, sent.MessageID, ticket)
+	}
 }
 
 
@@ -173,6 +233,7 @@ func main() {
 		Topic:   cfg.Kafka.Topic,
 		GroupID: "notifier-group",
 	})
+	defer reader.Close()
 
 	log.Println("Notifier запущен ")
 
@@ -188,45 +249,46 @@ func main() {
 			log.Printf("Ошибка парсинга JSON: %v", err)
 			continue
 		}
+
 		if ticket.SubscriptionID <= 0 {
 			sendTicket(bot,conn, ctx, ticket)
 			continue
 		}
 
-		if ticket.SubscriptionID > 0 {
-			var lastPrice float64
+		var lastPrice float64
+		err = conn.QueryRow(ctx,
+			"SELECT last_price FROM subscriptions WHERE id=$1 AND chat_id=$2",
+			ticket.SubscriptionID, ticket.ChatID,
+		).Scan(&lastPrice)
+		if err != nil {
+			log.Printf("Подписка %d не найдена/не ваша: %v", ticket.SubscriptionID, err)
+			continue
+		}
 
-			err := conn.QueryRow(ctx,
-				"SELECT last_price FROM subscriptions WHERE id = $1", ticket.SubscriptionID,
-			).Scan(&lastPrice)
-			if err != nil {
-				log.Printf("Подписка %d не найдена в БД (возможно, удалена): %v", ticket.SubscriptionID, err)
-				continue
-			}
-			if ticket.NotFound || ticket.Price <= 0 {
-				continue
-			}
-			if lastPrice == 0 {
-				_, _ = conn.Exec(ctx,
-					"UPDATE subscriptions SET last_price = $1 WHERE id = $2",
-					ticket.Price, ticket.SubscriptionID,
-				)
-				log.Printf("Базовая цена сохранена %d: %.0f", ticket.SubscriptionID, ticket.Price)
-				sendTicket(bot,conn, ctx, ticket)
-				continue
-			}
+		if ticket.NotFound || ticket.Price <= 0 {
+			continue
+		}
+		if lastPrice == 0 {
+			_, _ = conn.Exec(ctx,
+				"UPDATE subscriptions SET last_price = $1 WHERE id = $2",
+				ticket.Price, ticket.SubscriptionID,
+			)
+			log.Printf("Базовая цена сохранена %d: %.0f", ticket.SubscriptionID, ticket.Price)
+			continue
+		}
 
-			if ticket.Price < lastPrice {
-				log.Printf("ЦЕНА УПАЛА %d: было %.0f, стало %.0f", ticket.SubscriptionID, lastPrice, ticket.Price)
-				_, _ = conn.Exec(ctx,
-					"UPDATE subscriptions SET last_price = $1 WHERE id = $2",
-					ticket.Price, ticket.SubscriptionID,
-				)
-				sendTicket(bot,conn, ctx, ticket)
-			} else {
-				log.Printf("Цена не упала %d: было %.0f, стало %.0f (молчим)", ticket.SubscriptionID, lastPrice, ticket.Price)
-			}
-
+		if ticket.Price < lastPrice {
+			log.Printf("ЦЕНА УПАЛА %d: было %.0f, стало %.0f", ticket.SubscriptionID, lastPrice, ticket.Price)
+			_, _ = conn.Exec(ctx,
+				"UPDATE subscriptions SET last_price = $1 WHERE id = $2",
+				ticket.Price, ticket.SubscriptionID,
+			)
+			log.Printf("SEND: chat=%d sub=%d price=%.0f link=%s kafka partition=%d offset=%d",
+    ticket.ChatID, ticket.SubscriptionID, ticket.Price, ticket.Link, m.Partition, m.Offset,
+)
+			sendTicket(bot,conn, ctx, ticket)
+		} else {
+			log.Printf("Цена не упала %d: было %.0f, стало %.0f ", ticket.SubscriptionID, lastPrice, ticket.Price)
 		}
 	}
 }

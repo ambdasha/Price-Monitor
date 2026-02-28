@@ -1,3 +1,4 @@
+//парсер сообщений
 package main
 
 import (
@@ -41,7 +42,8 @@ func main() {
 		log.Println("проверка на наличие подписок на мониторинг цен ")
 
 		rows, err := conn.Query(ctx,
-			"SELECT id, chat_id, origin_code, COALESCE(origin_name,''), destination_code, COALESCE(destination_name,''), departure_date, COALESCE(airline,''), COALESCE(direct,false) FROM subscriptions")
+			"SELECT id, chat_id, origin_code, COALESCE(origin_name,''), destination_code, COALESCE(destination_name,''), departure_date, COALESCE(airline,''), COALESCE(direct,false) FROM subscriptions WHERE departure_date >= CURRENT_DATE",
+		)
 		if err != nil {
 			log.Printf("Ошибка запроса к БД: %v", err)
 			return

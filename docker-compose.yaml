@@ -86,6 +86,8 @@ services:
     environment:
       DB_URL: ${DB_URL}
       KAFKA_BROKER: ${KAFKA_BROKER}
+      KAFKA_TOPIC: ${KAFKA_TOPIC}
+      KAFKA_SEARCH_TOPIC: ${KAFKA_SEARCH_TOPIC}
       TRAVELPAYOUTS_TOKEN: ${TRAVELPAYOUTS_TOKEN}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
     depends_on:
@@ -104,11 +106,15 @@ services:
     environment:
       DB_URL: ${DB_URL}
       KAFKA_BROKER: ${KAFKA_BROKER}
+      KAFKA_TOPIC: ${KAFKA_TOPIC}
+      KAFKA_SEARCH_TOPIC: ${KAFKA_SEARCH_TOPIC}
       TRAVELPAYOUTS_TOKEN: ${TRAVELPAYOUTS_TOKEN}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
     depends_on:
       db:
         condition: service_healthy
+      kafka:
+        condition: service_started
     networks:              
       - price_monitor_net
   notifier:
@@ -121,6 +127,8 @@ services:
     environment:
       DB_URL: ${DB_URL}
       KAFKA_BROKER: ${KAFKA_BROKER}
+      KAFKA_TOPIC: ${KAFKA_TOPIC}
+      KAFKA_SEARCH_TOPIC: ${KAFKA_SEARCH_TOPIC}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
       TRAVELPAYOUTS_TOKEN: ${TRAVELPAYOUTS_TOKEN}
     depends_on:

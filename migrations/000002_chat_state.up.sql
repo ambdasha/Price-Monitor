@@ -1,4 +1,4 @@
--- 000002_chat_state.up.sql
+
 CREATE TABLE IF NOT EXISTS chat_state (
   chat_id BIGINT PRIMARY KEY,
   last_track_message_id INTEGER NOT NULL DEFAULT 0,
